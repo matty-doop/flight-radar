@@ -56,7 +56,7 @@ async function start() {
   process.env.HOST = '127.0.0.1';       // this computer only
   delete process.env.APP_PASSWORD;
   process.env.DATA_DIR = app.getPath('userData');
-  require('./server.js');
+  require('./server.js').start();
 
   const home = `http://127.0.0.1:${port}`;
   win = new BrowserWindow({

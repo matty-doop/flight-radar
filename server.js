@@ -433,18 +433,6 @@ function updateFlight(w, ac, route, now) {
   };
 }
 
-let watchBusy = false;
-setInterval(async () => {
-  if (watchBusy) return;
-  watchBusy = true;
-  try { for (const w of [...watchers.values()]) await pollWatcher(w); } finally { watchBusy = false; }
-}, WATCH_MS);
-// resume watching the airports from last time, so takeoffs are caught while the page is closed
-try {
-  JSON.parse(fs.readFileSync(WATCH_FILE, 'utf8')).slice(-MAX_WATCHERS)
-    .reduce((p, c) => p.then(() => ensureWatcher(c)).catch(() => {}), Promise.resolve());
-} catch {}
-
 // ---------- http ----------
 // The page may only run code that ships with the app, and only load map tiles from OpenStreetMap.
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org https://server.arcgisonline.com https://tilecache.rainviewer.com https://mesonet.agron.iastate.edu; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
@@ -454,7 +442,7 @@ function send(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/healthz') { res.writeHead(200); return res.end('ok'); }
   if (!authorized(req)) {
@@ -495,10 +483,29 @@ http.createServer(async (req, res) => {
     if (!p.startsWith(PUBLIC + path.sep)) { res.writeHead(403); return res.end(); }
     fs.readFile(p, (err, data) => {
       if (err) { res.writeHead(404); return res.end('not found'); }
-      res.writeHead(200, { 'Content-Type': MIME[path.extname(p)] || 'application/octet-stream', 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff' });
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(p)] || 'application/octet-stream', 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' });
       res.end(data);
     });
   } catch (e) {
     send(res, 502, { error: String(e.message || e) });
   }
-}).listen(PORT, HOST, () => console.log(`Flight tracker running at http://localhost:${PORT}${PASSWORD ? ' (password protected)' : ''}`));
+});
+
+function start() {
+  let watchBusy = false;
+  setInterval(async () => {
+    if (watchBusy) return;
+    watchBusy = true;
+    try { for (const w of [...watchers.values()]) await pollWatcher(w); } finally { watchBusy = false; }
+  }, WATCH_MS);
+  // resume watching the airports from last time, so takeoffs are caught while the page is closed
+  try {
+    JSON.parse(fs.readFileSync(WATCH_FILE, 'utf8')).slice(-MAX_WATCHERS)
+      .reduce((p, c) => p.then(() => ensureWatcher(c)).catch(() => {}), Promise.resolve());
+  } catch {}
+  server.listen(PORT, HOST, () => console.log(`Flight tracker running at http://localhost:${PORT}${PASSWORD ? ' (password protected)' : ''}`));
+}
+
+// "node server.js" starts it; the desktop app calls start() itself; tests only load it.
+if (require.main === module) start();
+module.exports = { start, server, LIVE, liveFetch, updateFlight, flightState, distNm, bearing };
