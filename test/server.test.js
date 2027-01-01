@@ -2,6 +2,7 @@
 // fetch is replaced with a stand-in.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+process.env.DATA_DIR = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'flight-radar-test-'));
 const { LIVE, liveFetch, updateFlight, flightState, server } = require('../server.js');
 const near = (a, b, tol) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`);
 
@@ -201,4 +202,62 @@ test('turning away later: dropped if never seen leaving, flagged if it was, igno
   assert.equal(f.off, true); assert.equal(f.eta, null);
   const back = seen(flying(between(ORD, SLC, .46), { track: 270 }), T0 + 66 * MIN, 'KSLC');
   assert.ok(!back.off); assert.ok(back.eta);
+});
+
+// ---------- second route source ----------
+test('wrong published route: uses the second source if its route fits', async () => {
+  const { pollWatcher, flightStatus, SECOND } = require('../server.js');
+  SECOND.gap = 0;
+  const BOS = { icao: 'KBOS', iata: 'BOS', lat: 42.364, lon: -71.005, elev: 20 };
+  const db = (icao, lat, lon) => ({ icao_code: icao, iata_code: icao.slice(1), name: icao, municipality: icao, latitude: lat, longitude: lon, elevation: 0 });
+  const ordNassau = { origin: db('KORD', 41.978, -87.904), destination: db('MYNN', 25.039, -77.466) };
+  const answers = { RA1: ordNassau, RB1: ordNassau, RC1: { origin: db('KSEA', 47.4, -122.3), destination: db('KORD', 41.978, -87.904) }, RD1: null };
+  const watch = (apt, cs) => { const e = { cs, pts: [ORD, BOS] }; return { icao: apt.icao, apt, list: [e], byCs: new Map([[cs, e]]), flights: new Map(), alerts: new Set(), cursor: 0 }; };
+  let plane, asked = [];
+  const settle = () => new Promise(r => setTimeout(r, 30));
+  const real = globalThis.fetch;
+  for (const s of LIVE) Object.assign(s, { gap: 0, nextAt: 0, blockedUntil: 0 });
+  globalThis.fetch = async u => {
+    if (u.includes('adsbdb')) { const cs = u.split('/').pop(); asked.push(cs); return answers[cs] ? reply(200, { response: { flightroute: answers[cs] } }) : reply(404, {}); }
+    return u.includes('opensky') ? reply(500) : reply(200, { ac: u.includes(plane.flight) ? [plane] : [] });
+  };
+  try {
+    const poll = async (w, cs, p, o) => { plane = { ...flying(p, o), flight: cs }; await pollWatcher(w); await settle(); return w.flights.get(cs); };
+    const south = { lat: 37.9, lon: -85.3 }, heading = { track: 150 }; // Chicago to Nassau, listed as Chicago to Boston
+
+    const chicago = watch(ORD, 'RA1');
+    assert.equal(await poll(chicago, 'RA1', south, heading), undefined);      // not on the listed route
+    const f = await poll(chicago, 'RA1', south, heading);                     // corrected
+    assert.equal(f.dest.icao, 'MYNN'); assert.equal(f.dir, 'out'); assert.equal(f.second, true);
+
+    // at a busy airport, it is asked for again at once, not when the scan next comes round
+    const busy = watch(ORD, 'RF1'); answers.RF1 = ordNassau;
+    for (let i = 0; i < 3000; i++) { const e = { cs: 'ZZ' + i, pts: [ORD, BOS] }; busy.list.push(e); busy.byCs.set(e.cs, e); }
+    await poll(busy, 'RF1', south, heading);
+    assert.equal((await poll(busy, 'RF1', south, heading)).dest.icao, 'MYNN');
+
+    const boston = watch(BOS, 'RB1');                                         // never was going to Boston
+    await poll(boston, 'RB1', south, heading); assert.equal(await poll(boston, 'RB1', south, heading), undefined);
+    assert.equal(flightStatus(boston, 'RB1', Date.now()).dest.icao, 'MYNN');
+
+    for (const cs of ['RC1', 'RD1']) {                                        // answer doesn't fit / no answer
+      const w = watch(ORD, cs);
+      for (let i = 0; i < 4; i++) assert.equal(await poll(w, cs, south, heading), undefined);
+    }
+    const good = watch(ORD, 'RE1');                                           // listed route is fine: don't ask
+    assert.equal((await poll(good, 'RE1', between(ORD, BOS, .5), { track: 90 })).dest.icao, 'KBOS');
+    assert.deepEqual(asked, ['RA1', 'RF1', 'RB1', 'RC1', 'RD1']);                    // each asked once
+  } finally { globalThis.fetch = real; }
+});
+
+test('second source: a rest after trouble, and the answer is not remembered', async () => {
+  const { lookupSecondRoute, SECOND } = require('../server.js');
+  let calls = 0; const real = globalThis.fetch; globalThis.fetch = async () => { calls++; return reply(429); };
+  try {
+    SECOND.restUntil = 0;
+    assert.equal(await lookupSecondRoute('RX1'), undefined); assert.equal(await lookupSecondRoute('RX2'), undefined);
+    assert.equal(calls, 1);
+    SECOND.restUntil = 0; globalThis.fetch = async () => reply(404);
+    assert.equal(await lookupSecondRoute('RX1'), null);
+  } finally { globalThis.fetch = real; SECOND.restUntil = 0; }
 });

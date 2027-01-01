@@ -145,10 +145,11 @@ function renderDetail() {
   const h = el('h2', '', csOf(ac) || ac.r || ac.hex.toUpperCase());
   const x = el('button', '', '×'); x.title = 'Deselect'; x.onclick = () => select(null);
   h.append(x);
-  const r = ac._w ? { airports: [ac._w.orig, ac._w.dest] } : routes.get(csOf(ac));
+  const r = ac._w ? { airports: [ac._w.orig, ac._w.dest], second: ac._w.second } : routes.get(csOf(ac));
   const routeLine = el('div', 'muted', r && r.airports.length
     ? r.airports.map(a => `${a.location || a.name} (${a.iata || a.icao})`).join(' → ')
     : 'No published route for this callsign');
+  if (r && r.second) routeLine.append(el('div', '', 'Route from adsbdb; the main list had none or an old one'));
   if (r && !ac._w && !routeFits(ac, r)) routeLine.textContent = `Published route (${r.airports.map(a => a.iata || a.icao).join(' → ')}) is out of date: it's flying somewhere else`;
   if (ac._w) routeLine.append(el('div', 'when', timing(ac)));
   const dl = el('dl');

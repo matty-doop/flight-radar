@@ -2,14 +2,17 @@
 import { distNm, bearing, angDiff } from './geo.js';
 import { csOf, onGround, altOf, vsOf, trackOf } from './aircraft.js';
 
-// False if a plane in mid-flight is clearly not flying towards anywhere on its published route,
-// which means the route is out of date. Same rule as offRoute in server.js.
+// False if a plane in mid-flight is nowhere near its published route, or clearly not flying towards
+// anywhere on it, which means the route is out of date. Same rules as fitsRoute in server.js.
 export function routeFits(ac, r) {
   const p = r.airports || [];
   if (onGround(ac) || ac.track == null || ac.lat == null || p.length < 2 || p.some(a => a.lat == null)) return true;
   const d = a => distNm(ac.lat, ac.lon, a.lat, a.lon);
-  return p.slice(1).some((to, i) => d(p[i]) <= 60 || d(to) <= 60 || distNm(p[i].lat, p[i].lon, to.lat, to.lon) >= 3000 ||
-    angDiff(ac.track, bearing(ac.lat, ac.lon, to.lat, to.lon)) <= 80);
+  return p.slice(1).some((to, i) => {
+    const leg = distNm(p[i].lat, p[i].lon, to.lat, to.lon), a = d(p[i]), b = d(to);
+    return a + b - leg <= Math.max(150, 0.3 * leg) &&
+      (a <= 60 || b <= 60 || leg >= 3000 || angDiff(ac.track, bearing(ac.lat, ac.lon, to.lat, to.lon)) <= 80);
+  });
 }
 
 // Direction relative to the selected airport.

@@ -1,6 +1,7 @@
 // Local flight tracker server. No dependencies, no API keys.
 // Live positions: adsb.fi (fallback adsb.lol) - community ADS-B feeds, free and open.
-// Routes/airports: adsb.lol's public copy of the VRS standing-data set.
+// Routes/airports: adsb.lol's public copy of the VRS standing-data set, with adsbdb.com as a
+// second opinion for flights that aren't flying their published route.
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -145,6 +146,33 @@ async function lookupRoute(cs) {
   routeCache[cs] = { t: Date.now(), r };
   saveCacheSoon();
   return r;
+}
+
+// The second route source, asked only when the published route is missing or doesn't fit the plane.
+// Answers are kept for a day under "2:callsign", in the same file as the others. One request at a
+// time with a pause between, and a rest after any trouble. undefined = couldn't ask just now.
+const SECOND = { gap: 300, line: Promise.resolve(), restUntil: 0 };
+const secondAirport = a => ({ icao: a.icao_code, iata: a.iata_code, name: a.name, location: a.municipality, lat: a.latitude, lon: a.longitude, elev: a.elevation || 0 });
+function lookupSecondRoute(cs) {
+  const key = '2:' + cs, fresh = () => { const h = routeCache[key]; return h && Date.now() - h.t < DAY ? h : null; };
+  if (fresh()) return Promise.resolve(fresh().r);
+  const turn = SECOND.line.then(async () => {
+    if (fresh()) return fresh().r;
+    if (Date.now() < SECOND.restUntil) return undefined;
+    try {
+      const j = await getJson('https://api.adsbdb.com/v0/callsign/' + cs, 8000);
+      const f = j && j.response && j.response.flightroute;
+      const airports = f && f.origin && f.destination ? [f.origin, f.midpoint, f.destination].filter(Boolean).map(secondAirport) : [];
+      const r = airports.length > 1 && airports.every(a => a.icao && isFinite(a.lat) && isFinite(a.lon))
+        ? { codes: airports.map(a => a.icao), airports, second: true } : null;
+      routeCache[key] = { t: Date.now(), r };
+      saveCacheSoon();
+      await sleep(SECOND.gap);
+      return r;
+    } catch { SECOND.restUntil = Date.now() + 60e3; return undefined; }
+  });
+  SECOND.line = turn;
+  return turn;
 }
 
 async function mapLimit(items, limit, fn) {
@@ -310,6 +338,10 @@ async function openWatcher(icao) {
     if (pts.length < 2 || pts.some(p => !p)) continue;
     list.push({ cs: f[0], pts });
   }
+  // flights the published list doesn't have here, but the second source did in the last day
+  const listed = new Set(list.map(r => r.cs));
+  for (const [k, { t, r }] of Object.entries(routeCache))
+    if (k.startsWith('2:') && r && r.codes.includes(icao) && Date.now() - t < DAY && !listed.has(k.slice(2))) list.push({ cs: k.slice(2), pts: r.airports, second: true });
   const w = { icao, apt, list, byCs: new Map(list.map(r => [r.cs, r])), cursor: 0, flights: new Map(), alerts: new Set(), source: null, error: null };
   watchers.set(icao, w);
   dropOldWatchers();
@@ -318,12 +350,41 @@ async function openWatcher(icao) {
   return w;
 }
 
+// Flights found to be on another route than the published one: callsign -> {pts, seen}.
+const corrected = new Map();
+function routeFor(w, cs, now) {
+  const c = corrected.get(cs);
+  if (c && now - c.seen < 6 * 3600e3) return c;
+  corrected.delete(cs);
+  return w.byCs.get(cs);
+}
+// Is the plane somewhere along one of the route's legs, flying the right way?
+const fitsRoute = (ac, pts) => pts.slice(1).some((to, i) => !offRoute(ac, ac.track, pts[i], to) &&
+  distNm(ac, pts[i]) + distNm(ac, to) - distNm(pts[i], to) <= Math.max(150, 0.3 * distNm(pts[i], to)));
+
+// The plane isn't flying the route we have for it: see if the second source knows better.
+async function trySecondRoute(cs, ac, tried) {
+  if (ac.track == null) return;
+  const r = await lookupSecondRoute(cs);
+  if (!r || r.codes.join() === tried.map(p => p.icao).join() || !fitsRoute(ac, r.airports)) return;
+  const pts = r.airports, s = flightState.get(cs);
+  corrected.set(cs, { cs, pts, second: true, seen: Date.now() });
+  // keep a takeoff we saw, if it was from an airport on the new route
+  const leg = s && s.phase === 'air' && !s.takeoffEst ? pts.findIndex((p, i) => i < pts.length - 1 && p.icao === tried[s.leg].icao) : -1;
+  if (leg >= 0) Object.assign(s, { leg, trailLeg: leg, off: false, offAt: null, nearDest: false });
+  else flightState.delete(cs);
+  // other airports being watched should follow it too
+  for (const w of watchers.values()) if (r.codes.includes(w.icao) && !w.byCs.has(cs)) { const e = { cs, pts, second: true }; w.byCs.set(cs, e); w.list.push(e); }
+}
+
 async function pollWatcher(w) {
   if (!w.list.length) return;
   w.polled = Date.now();
   // flights with alerts first, so they are never the ones left out at a very busy airport
   const keys = hasAlerts(w) ? new Set([...w.alerts, ...w.flights.keys()]) : w.flights.keys();
-  const active = [...keys].slice(0, CHUNK - 20).map(cs => w.byCs.get(cs)).filter(Boolean);
+  // flights just corrected to a route through here next, rather than when the scan comes round again
+  const fixed = [...corrected.values()].filter(c => Date.now() - c.seen < 120e3 && w.byCs.has(c.cs) && c.pts.some(p => p.icao === w.icao)).map(c => c.cs);
+  const active = [...new Set([...fixed, ...keys])].slice(0, CHUNK - 20).map(cs => w.byCs.get(cs)).filter(Boolean);
   const want = new Set(active.map(r => r.cs));
   const chunk = active.slice();
   for (let n = 0; n < w.list.length && chunk.length < CHUNK; n++) {
@@ -337,10 +398,15 @@ async function pollWatcher(w) {
     w.error = null; w.source = source;
     const now = Date.now();
     for (const ac of j.ac || j.aircraft || []) {
-      const cs = (ac.flight || '').trim(), route = w.byCs.get(cs);
+      const cs = (ac.flight || '').trim(), route = w.byCs.has(cs) && routeFor(w, cs, now);
       if (!route || ac.lat == null || (ac.seen_pos ?? 0) > 90) continue;
+      if (!route.pts.some(p => p.icao === w.icao)) { w.flights.delete(cs); continue; } // really on a route elsewhere
       const f = updateFlight(w, ac, route, now);
       if (f) w.flights.set(cs, f); else w.flights.delete(cs);
+      const c = corrected.get(cs);
+      if (c && f && !f.off) c.seen = now;
+      else if (c && !f) corrected.delete(cs); // no longer fits either: go back to the published one
+      if ((!f || f.off) && ac.alt_baro !== 'ground' && !c) trySecondRoute(cs, ac, route.pts);
       if (f && f.phase === 'air') fetchHistory(ac.hex, cs, route);
     }
     const maxAge = 90e3; // followed flights are re-checked every poll, so 90 s unseen means gone
@@ -408,7 +474,9 @@ function flightsSince(w, since) {
 // that disappears low and close to its destination, or near it and past its ETA, is reported as
 // arrived with likely: true. Null if it can't be seen and there is no reason to think it landed.
 function flightStatus(w, cs, now) {
-  const f = w.flights.get(cs), st = flightState.get(cs), r = w.byCs.get(cs);
+  const f = w.flights.get(cs), st = flightState.get(cs), r = routeFor(w, cs, now);
+  // turned out to be going somewhere else: say where
+  if (r && r.second && !r.pts.some(p => p.icao === w.icao)) return { phase: 'air', orig: r.pts[0], dest: r.pts[r.pts.length - 1], elsewhere: true, eta: null };
   if (f) return { phase: f.phase, orig: f.orig, dest: f.dest, eta: f.eta, takeoff: f.takeoff, takeoffEst: f.takeoffEst, landed: f.landed };
   if (!st || !r || st.phase !== 'air' || now - st.seen < 90e3 || now - st.seen > 3 * 3600e3) return null;
   if (!st.nearDest && !(st.lastDest < 30 && now > st.eta)) return null;
@@ -511,7 +579,7 @@ function updateFlight(w, ac, route, now) {
     t: now, ac: slimAircraft(ac), orig: brief(o), dest: brief(d), trail: st.trail,
     dir: d.icao === w.icao ? 'in' : o.icao === w.icao ? 'out' : null,
     phase: st.phase, takeoff: st.takeoff, takeoffEst: st.takeoffEst, landed: st.landed,
-    legDist, remaining, off: st.off || undefined,
+    legDist, remaining, off: st.off || undefined, second: route.second,
     eta: st.eta,
     estMin: Math.round(legDist / 400 * 60 + 12),
   };
@@ -552,7 +620,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/routes') {
       const list = (url.searchParams.get('cs') || '').toUpperCase().split(',')
         .filter(c => /^[A-Z0-9]{3,8}$/.test(c)).slice(0, 60);
-      const routes = await mapLimit(list, 6, lookupRoute);
+      const routes = await mapLimit(list, 6, url.searchParams.has('second') ? lookupSecondRoute : lookupRoute);
       const out = {};
       list.forEach((c, i) => { if (routes[i] !== undefined) out[c] = routes[i]; });
       return send(res, 200, out);
@@ -613,4 +681,4 @@ function start() {
 
 // "node server.js" starts it; the desktop app calls start() itself; tests only load it.
 if (require.main === module) start();
-module.exports = { start, server, LIVE, liveFetch, updateFlight, flightState, flightsSince, pollDue, flightStatus };
+module.exports = { start, server, LIVE, liveFetch, updateFlight, flightState, flightsSince, pollDue, flightStatus, pollWatcher, lookupSecondRoute, SECOND };

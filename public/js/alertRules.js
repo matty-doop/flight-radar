@@ -19,6 +19,10 @@ export function check(alert, s, now = Date.now()) {
   if (!s) return { go: [], want: expired ? [] : alert.want };
   const from = code(alert.orig), to = code(alert.dest), trip = `${from} → ${to}`;
   const sameLeg = s.orig.icao === alert.orig.icao && s.dest.icao === alert.dest.icao;
+  // left on a different route than the one shown when the alert was set
+  if (s.elsewhere || (!sameLeg && s.phase === 'air' && s.orig.icao === alert.orig.icao))
+    return { want: [], go: [{ event: 'rerouted', title: `${alert.cs} isn't flying ${trip} today`,
+      body: `It looks like it's going ${code(s.orig)} → ${code(s.dest)}, so this alert has been removed` }] };
   // already on its next leg, so it must have landed
   const movedOn = !sameLeg && s.orig.icao === alert.dest.icao;
   if (!sameLeg && !movedOn) return { go: [], want: expired ? [] : alert.want };

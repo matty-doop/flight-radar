@@ -12,6 +12,7 @@ export const st = {
 export const watchMode = () => !!st.apt && S.airlines && S.mode !== 'all';
 export const routes = new Map();       // callsign -> route | null
 export const routePending = new Set();
+export const secondAsked = new Set();  // callsigns already checked with the second route source
 export const tags = new Map();         // hex -> {dir:'in'|'out', t} from the approach/departure heuristic
 export const wasGroundAtApt = new Map(); // hex -> timestamp
 export const trails = new Map();       // hex -> [[lat,lon],...]

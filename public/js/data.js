@@ -1,11 +1,12 @@
 // Loading live positions and routes from the local server.
 import { $ } from './dom.js';
 import { S } from './settings.js';
-import { st, watchMode, routes, routePending, trails } from './state.js';
+import { st, watchMode, routes, routePending, secondAsked, trails } from './state.js';
 import { map } from './map.js';
 import { distNm } from './geo.js';
 import { AIRLINER, csOf, onGround } from './aircraft.js';
 import { render } from './draw.js';
+import { routeFits } from './traffic.js';
 import { pathKeeper } from './paths.js';
 
 function queryCentre() {
@@ -114,11 +115,34 @@ async function fetchRoutes() {
     if (/^[A-Z]{3}\d[A-Z0-9]{0,4}$/.test(cs) && !routes.has(cs) && !routePending.has(cs)) want.push(cs);
     if (want.length >= 50) break;
   }
+  await Promise.all([askRoutes(want, false), fetchSecondRoutes()]);
+}
+
+// Where the published route is missing or doesn't fit the plane, ask the second source, and use
+// its answer only if that one does fit.
+// Private-jet operators are left out: their callsigns mean a different trip every time.
+const ON_DEMAND = /^(EJA|EJM|LXJ|XOJ|VJA|VJT|JRE|JTL|NJE|WUP)/;
+async function fetchSecondRoutes() {
+  const planes = new Map();
+  for (const ac of st.aircraft) {
+    const cs = csOf(ac);
+    if (ac._w || ON_DEMAND.test(cs) || !routes.has(cs) || secondAsked.has(cs) || routePending.has(cs) || onGround(ac) || ac.track == null) continue;
+    const r = routes.get(cs);
+    if (!r || !routeFits(ac, r)) planes.set(cs, ac);
+    if (planes.size >= 15) break;
+  }
+  await askRoutes([...planes.keys()], true, (cs, r) => r && routeFits(planes.get(cs), r));
+}
+
+async function askRoutes(want, second, ok = () => true) {
   if (!want.length) return;
   want.forEach(c => routePending.add(c));
   try {
-    const j = await (await fetch('/api/routes?cs=' + want.join(','))).json();
-    for (const cs of want) if (cs in j) routes.set(cs, j[cs]);
+    const j = await (await fetch(`/api/routes?cs=${want.join(',')}${second ? '&second=1' : ''}`)).json();
+    for (const cs of want) if (cs in j) {
+      if (second) secondAsked.add(cs);
+      if (ok(cs, j[cs])) routes.set(cs, j[cs]);
+    }
     render();
   } catch {} finally { want.forEach(c => routePending.delete(c)); }
 }

@@ -182,3 +182,16 @@ test('an out-of-date published route is not used or shown', async () => {
   assert.equal(classify(ac, ctx({ apt: { ...ORD, elev: 680 }, routes }), T0), null);
   assert.match(timing({ _w: { orig: ORD, dest: SLC, phase: 'air', takeoff: T0, off: true } }), /heading away from SLC/);
 });
+
+test('alerts: says so when the flight turns out to be going somewhere else', async () => {
+  const { check } = await load('alertRules');
+  const r = check(alertFor('soon', 'landed'), air(60, { dest: { icao: 'MYNN', iata: 'NAS' } }), T0);
+  assert.deepEqual(r.want, []); assert.equal(r.go[0].title, "ASA1 isn't flying SEA → GEG today"); assert.match(r.go[0].body, /SEA → NAS/);
+});
+
+test('a route the plane is nowhere near does not fit, even flying the right way (UAL503)', async () => {
+  const { routeFits } = await load('traffic');
+  const r = { airports: [{ icao: 'KRDU', lat: 35.878, lon: -78.787 }, { icao: 'KEWR', lat: 40.693, lon: -74.169 }] };
+  assert.equal(routeFits({ lat: 41.2, lon: -88.6, track: 90, alt_baro: 17275 }, r), false);
+  assert.equal(routeFits({ lat: 38.3, lon: -76.6, track: 40, alt_baro: 30000 }, r), true);
+});
