@@ -5,7 +5,7 @@ import { st, watchMode, routes, tags, wasGroundAtApt, trails } from './state.js'
 import { map } from './map.js';
 import { gcLine } from './geo.js';
 import { csOf, onGround, vsOf, trackOf, kindOf } from './aircraft.js';
-import { classify, passes } from './traffic.js';
+import { classify, passes, routeFits } from './traffic.js';
 import { setFix, placeOf } from './motion.js';
 import { planeIcon } from './icons.js';
 import { alertRow } from './alerts.js';
@@ -149,6 +149,7 @@ function renderDetail() {
   const routeLine = el('div', 'muted', r && r.airports.length
     ? r.airports.map(a => `${a.location || a.name} (${a.iata || a.icao})`).join(' → ')
     : 'No published route for this callsign');
+  if (r && !ac._w && !routeFits(ac, r)) routeLine.textContent = `Published route (${r.airports.map(a => a.iata || a.icao).join(' → ')}) is out of date: it's flying somewhere else`;
   if (ac._w) routeLine.append(el('div', 'when', timing(ac)));
   const dl = el('dl');
   const rows = [

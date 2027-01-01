@@ -171,3 +171,14 @@ test('alerts: next leg means it landed, other trips are ignored, old ones expire
   assert.deepEqual(available(air(10), T0), ['landed']);
   assert.deepEqual(available({ phase: 'arrived' }, T0), []);
 });
+
+test('an out-of-date published route is not used or shown', async () => {
+  const { classify, routeFits } = await load('traffic'), { routeText, timing } = await load('format');
+  const ORD = { icao: 'KORD', iata: 'ORD', lat: 41.978, lon: -87.904 }, SLC = { icao: 'KSLC', iata: 'SLC', lat: 40.788, lon: -111.978 };
+  const r = { codes: ['KORD', 'KSLC'], airports: [ORD, SLC] }, routes = new Map([['DAL1979', r]]);
+  const ac = { hex: 'd', flight: 'DAL1979', lat: 40.5017, lon: -90.4168, track: 143, alt_baro: 37000 };
+  assert.equal(routeFits(ac, r), false); assert.equal(routeFits({ ...ac, track: 275 }, r), true);
+  assert.equal(routeText(ac, routes), ''); assert.equal(routeText({ ...ac, track: 275 }, routes), 'ORD → SLC');
+  assert.equal(classify(ac, ctx({ apt: { ...ORD, elev: 680 }, routes }), T0), null);
+  assert.match(timing({ _w: { orig: ORD, dest: SLC, phase: 'air', takeoff: T0, off: true } }), /heading away from SLC/);
+});

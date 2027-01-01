@@ -415,6 +415,14 @@ function flightStatus(w, cs, now) {
   return { phase: 'arrived', likely: true, orig: r.pts[st.leg], dest: r.pts[st.leg + 1], landed: st.seen };
 }
 
+// Airlines reuse flight numbers on new routes faster than the published list catches up. A plane
+// well away from both ends of a leg yet not flying towards its destination is on some other route.
+// (Not applied to very long flights, which can set off in surprising directions.)
+function offRoute(pos, track, from, to) {
+  return track != null && distNm(pos, from) > 60 && distNm(pos, to) > 60 && distNm(from, to) < 3000 &&
+    angDiff(track, bearing(pos, to)) > 80;
+}
+
 function updateFlight(w, ac, route, now) {
   const cs = route.cs, pts = route.pts, pos = { lat: ac.lat, lon: ac.lon };
   let st = flightState.get(cs);
@@ -464,9 +472,22 @@ function updateFlight(w, ac, route, now) {
     }
     // nowhere near the published route: the route list is wrong for today's flight
     if (bestDetour > Math.max(150, 0.3 * distNm(pts[best], pts[best + 1]))) return null;
+    // or near it, but flying somewhere else
+    if (offRoute(pos, ac.track, pts[best], pts[best + 1])) return null;
     st.leg = best; st.phase = 'air'; st.takeoffEst = true;
     st.takeoff = now - (distNm(pos, pts[best]) / Math.max(ac.gs || 0, 280) * 1.08 * 3600e3 + 4 * 60e3);
   }
+  // Followed for a while but now steadily flying away from where the route goes. If we never saw it
+  // leave its origin, the route is probably wrong: forget it. If we did, it may be diverting or
+  // turning back, so keep it and say so.
+  const toDest = distNm(pos, pts[st.leg + 1]);
+  if (st.phase === 'air' && offRoute(pos, ac.track, pts[st.leg], pts[st.leg + 1])) {
+    if (!st.offAt) { st.offAt = now; st.offDist = toDest; }
+    if (now - st.offAt > 3 * 60e3 && toDest > st.offDist) {
+      if (st.takeoffEst) { flightState.delete(cs); return null; }
+      st.off = true;
+    }
+  } else { st.offAt = null; st.off = false; }
   st.seen = now;
   // remember the path flown on this leg so any device opening the page can draw it
   if (st.trailLeg !== st.leg) { setTrail(st, []); st.trailLeg = st.leg; st.trailStart = now; st.histTried = 0; st.nearDest = false; }
@@ -484,13 +505,13 @@ function updateFlight(w, ac, route, now) {
   const o = pts[st.leg], d = pts[st.leg + 1];
   const legDist = distNm(o, d), remaining = distNm(pos, d);
   // still far out: assume at least cruise speed, so a slow climb-out doesn't inflate the ETA
-  st.eta = st.phase === 'air' ? now + remaining / Math.max(ac.gs || 0, remaining > 100 ? 380 : 200) * 3600e3 + 3 * 60e3 : null;
+  st.eta = st.phase === 'air' && !st.off ? now + remaining / Math.max(ac.gs || 0, remaining > 100 ? 380 : 200) * 3600e3 + 3 * 60e3 : null;
   const brief = a => ({ icao: a.icao, iata: a.iata, name: a.name, location: a.location, lat: a.lat, lon: a.lon });
   return {
     t: now, ac: slimAircraft(ac), orig: brief(o), dest: brief(d), trail: st.trail,
     dir: d.icao === w.icao ? 'in' : o.icao === w.icao ? 'out' : null,
     phase: st.phase, takeoff: st.takeoff, takeoffEst: st.takeoffEst, landed: st.landed,
-    legDist, remaining,
+    legDist, remaining, off: st.off || undefined,
     eta: st.eta,
     estMin: Math.round(legDist / 400 * 60 + 12),
   };

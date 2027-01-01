@@ -2,6 +2,16 @@
 import { distNm, bearing, angDiff } from './geo.js';
 import { csOf, onGround, altOf, vsOf, trackOf } from './aircraft.js';
 
+// False if a plane in mid-flight is clearly not flying towards anywhere on its published route,
+// which means the route is out of date. Same rule as offRoute in server.js.
+export function routeFits(ac, r) {
+  const p = r.airports || [];
+  if (onGround(ac) || ac.track == null || ac.lat == null || p.length < 2 || p.some(a => a.lat == null)) return true;
+  const d = a => distNm(ac.lat, ac.lon, a.lat, a.lon);
+  return p.slice(1).some((to, i) => d(p[i]) <= 60 || d(to) <= 60 || distNm(p[i].lat, p[i].lon, to.lat, to.lon) >= 3000 ||
+    angDiff(ac.track, bearing(ac.lat, ac.lon, to.lat, to.lon)) <= 80);
+}
+
 // Direction relative to the selected airport.
 // Returns {dir:'in'|'out'|'gnd', sure:bool} or null. "sure" = from the published route.
 export function classify(ac, { apt, routes, tags, wasGroundAtApt }, now = Date.now()) {
@@ -13,7 +23,7 @@ export function classify(ac, { apt, routes, tags, wasGroundAtApt }, now = Date.n
   if (gnd && d < 2.5) { wasGroundAtApt.set(ac.hex, now); return { dir: 'gnd', sure: true }; }
 
   const r = routes.get(csOf(ac));
-  if (r && r.codes) {
+  if (r && r.codes && routeFits(ac, r)) {
     const i = r.codes.indexOf(apt.icao);
     if (i >= 0) {
       const isDest = i > 0, isOrig = i < r.codes.length - 1;

@@ -180,3 +180,25 @@ test('flight status: a landing nobody saw is reported as likely, a lost signal i
   assert.equal(near(3), null); assert.equal(near(20).likely, true);
   assert.equal(status([flying(between(A, B, .5)), T0])(60), null); // lost mid-route
 });
+
+// ---------- published route out of date ----------
+const ORD = { icao: 'KORD', iata: 'ORD', lat: 41.978, lon: -87.904, elev: 680 }, SLC = { icao: 'KSLC', iata: 'SLC', lat: 40.788, lon: -111.978, elev: 4227 };
+test('a plane near the route but flying elsewhere is not taken for it (DAL1979)', () => {
+  const see = flight(ORD, SLC), spot = { lat: 40.5017, lon: -90.4168 };
+  assert.equal(see(flying(spot, { track: 143, alt_baro: 37000, gs: 553 }), T0, 'KSLC'), null);
+  assert.equal(see(flying(spot, { track: 275 }), T0 + MIN, 'KSLC').dir, 'in'); // right way: accepted
+});
+
+test('turning away later: dropped if never seen leaving, flagged if it was, ignored if brief', () => {
+  const turnBack = see => { let f; for (let i = 0; i <= 5; i++) f = see(flying(between(ORD, SLC, .5 - i * .01), { track: 90 }), T0 + (60 + i) * MIN, 'KSLC'); return f; };
+  const guessed = flight(ORD, SLC);
+  guessed(flying(between(ORD, SLC, .5), { track: 270 }), T0 + 59 * MIN, 'KSLC');
+  assert.equal(turnBack(guessed), null);
+  const seen = flight(ORD, SLC);
+  seen(ground(ORD), T0, 'KSLC'); seen(flying(between(ORD, SLC, .03), { track: 270 }), T0 + MIN, 'KSLC');
+  for (let i = 1; i < 6; i++) seen(flying(between(ORD, SLC, i * .1), { track: 270 }), T0 + i * 10 * MIN, 'KSLC');
+  const f = turnBack(seen);
+  assert.equal(f.off, true); assert.equal(f.eta, null);
+  const back = seen(flying(between(ORD, SLC, .46), { track: 270 }), T0 + 66 * MIN, 'KSLC');
+  assert.ok(!back.off); assert.ok(back.eta);
+});
