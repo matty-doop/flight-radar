@@ -120,3 +120,47 @@ test('serves the page and its modules, and nothing outside public/', async () =>
     assert.equal((await fetch(`${base}/api/aircraft?lat=999&lon=0`)).status, 400);
   } finally { server.closeAllConnections(); server.close(); }
 });
+
+// ---------- sending only what's new ----------
+test('a page keeps complete flight paths while being sent only the new points', async () => {
+  const { pathKeeper } = await import('../public/js/paths.js');
+  const { flightsSince } = require('../server.js');
+  const route = { cs: 'PATH1', pts: [A, B, C] }, w = { icao: 'KGEG', flights: new Map() };
+  const see = (ac, t) => w.flights.set('PATH1', updateFlight(w, ac, route, t));
+  const keeper = pathKeeper(), sizes = [];
+  const load = (icao = 'KGEG') => {
+    const since = +new URL(keeper.url(icao), 'http://x').searchParams.get('since');
+    // the newest number any point has is what the server reports as seq
+    const st = flightState.get('PATH1'), j = JSON.parse(JSON.stringify({ flights: flightsSince(w, since), seq: Math.max(st.rebuilt, ...st.seqs) }));
+    sizes.push((j.flights[0].trail || j.flights[0].add).length);
+    keeper.fill(icao, j);
+    return j.flights[0].trail;
+  };
+  const actual = () => flightState.get('PATH1').trail;
+  for (let i = 0; i <= 20; i++) { see(flying(between(A, B, .02 * i + .1)), T0 + i * MIN); assert.deepEqual(load(), actual()); }
+  assert.deepEqual(sizes, Array(21).fill(1));
+  assert.deepEqual(load(), actual()); assert.equal(sizes.at(-1), 0);      // nothing new
+  load('KSEA'); assert.equal(sizes.at(-1), 21);                           // other airport: starts over
+  load('KGEG');
+  for (let i = 0; i < 850; i++) see(flying({ lat: 47.5 + (i % 2) * .05, lon: -120 + i * .001 }), T0 + 21 * MIN + i * 1000);
+  assert.ok(actual().length < 800); assert.deepEqual(load(), actual());   // old part was thinned out
+  see(ground(B), T0 + 60 * MIN); see(ground(B), T0 + 76 * MIN); see(flying(between(B, C, .1)), T0 + 77 * MIN);
+  assert.ok(actual().length < 5); assert.deepEqual(load(), actual());     // next leg: new path
+});
+
+test('a page that missed points asks for the whole path again', async () => {
+  const { pathKeeper } = await import('../public/js/paths.js');
+  const k = pathKeeper();
+  k.url('KGEG');
+  k.fill('KGEG', { seq: 50, flights: [{ cs: 'X', trail: [[1, 1]] }] });
+  assert.match(k.url('KGEG'), /since=50$/);
+  k.fill('KGEG', { seq: 60, flights: [{ cs: 'X', add: [[4, 4]], points: 4 }] });
+  assert.match(k.url('KGEG'), /since=0$/);
+});
+
+test('unviewed airports are checked every 30 s, viewed ones every time', () => {
+  const { pollDue } = require('../server.js');
+  const polls = viewed => { const w = { viewed, polled: 0 }; let c = 0; for (let t = T0; t < T0 + 10 * MIN; t += 5000) if (pollDue(w, t)) { w.polled = t; c++; } return c; };
+  assert.equal(polls(0), 20);
+  assert.equal(polls(T0 + 10 * MIN), 120);
+});

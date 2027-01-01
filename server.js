@@ -157,13 +157,21 @@ async function mapLimit(items, limit, fn) {
 }
 
 // ---------- live aircraft ----------
+// Only the fields the page uses; the feeds send about twice as many.
+const AC_FIELDS = ['hex', 'flight', 'r', 't', 'desc', 'ownOp', 'category', 'lat', 'lon', 'alt_baro', 'alt_geom', 'gs',
+  'track', 'true_heading', 'mag_heading', 'track_rate', 'baro_rate', 'geom_rate', 'seen_pos', 'squawk'];
+function slimAircraft(ac) {
+  const out = {};
+  for (const k of AC_FIELDS) if (ac[k] !== undefined) out[k] = ac[k];
+  return out;
+}
 const acCache = new Map(); // key -> {t, body}
 async function getAircraft(lat, lon, dist) {
   const key = `${lat.toFixed(2)},${lon.toFixed(2)},${dist}`;
   const hit = acCache.get(key);
   if (hit && Date.now() - hit.t < 2500) return hit.body;
   const { source, j } = await liveFetch('point', lat, lon, dist);
-  const body = { source, now: j.now, ac: j.aircraft || j.ac || [] };
+  const body = { source, now: j.now, ac: (j.aircraft || j.ac || []).map(slimAircraft) };
   acCache.set(key, { t: Date.now(), body });
   if (acCache.size > 50) acCache.delete(acCache.keys().next().value);
   return body;
@@ -266,6 +274,11 @@ const flightState = new Map(); // callsign -> {leg, phase, takeoff, takeoffEst, 
 // Each poll asks for up to CHUNK flight numbers in one request: first every flight already being
 // followed (so positions stay fresh), then the next slice of the rest, to spot new departures.
 const MAX_WATCHERS = 3, CHUNK = 250, WATCH_MS = 5000;
+// An airport nobody has looked at for a minute is checked less often, so the one on screen gets
+// the requests. 30 s is still often enough to keep following flights and catch takeoffs.
+const IDLE_AFTER = 60e3, IDLE_MS = 30e3;
+const isIdle = (w, now) => now - (w.viewed || 0) > IDLE_AFTER;
+const pollDue = (w, now) => !isIdle(w, now) || now - (w.polled || 0) > IDLE_MS - WATCH_MS / 2;
 
 async function ensureWatcher(icao) {
   let w = watchers.get(icao);
@@ -293,6 +306,7 @@ async function ensureWatcher(icao) {
 
 async function pollWatcher(w) {
   if (!w.list.length) return;
+  w.polled = Date.now();
   const active = [...w.flights.keys()].slice(0, CHUNK - 20).map(cs => w.byCs.get(cs)).filter(Boolean);
   const want = new Set(active.map(r => r.cs));
   const chunk = active.slice();
@@ -342,7 +356,7 @@ async function fetchHistory(hex, cs, route) {
     if (pathPts.length < 2) return;
     const step = Math.ceil(pathPts.length / 400);
     const hist = pathPts.filter((_, i) => i % step === 0).map(p => [p[1], p[2]]);
-    st.trail = hist.concat(st.trail || []);
+    setTrail(st, hist.concat(st.trail || []));
     // if the track really starts at the origin airport, its first airborne moment is the takeoff
     const o = route.pts[st.leg], t0 = pathPts[0];
     if (o && distNm({ lat: t0[1], lon: t0[2] }, o) < 12 && now - t0[0] * 1000 < 20 * 3600e3) {
@@ -351,6 +365,27 @@ async function fetchHistory(hex, cs, route) {
   } catch (e) {
     if (history.status !== 'ok') history.status = 'unavailable';
   }
+}
+
+// Path points are numbered in the order they were recorded, so a page that already has a path
+// can be sent just the newer points. The numbers start from the clock so they keep rising when
+// the server restarts. st.rebuilt marks the last time a path changed other than at its end.
+let pathSeq = Date.now() * 1000;
+function setTrail(st, trail) { st.trail = trail; st.seqs = trail.map(() => 0); st.rebuilt = ++pathSeq; }
+function addPoint(st, p) { st.trail.push(p); st.seqs.push(++pathSeq); }
+// The flights to send to a page that has everything up to number `since` (0 = nothing yet).
+function flightsSince(w, since) {
+  const out = [];
+  for (const [cs, f] of w.flights) {
+    if (!f.dir) continue;
+    const st = flightState.get(cs);
+    if (!st || !(since >= st.rebuilt)) { out.push({ cs, ...f, trail: st ? st.trail : f.trail }); continue; }
+    const { trail, ...rest } = f;
+    let i = st.trail.length;
+    while (i > 0 && st.seqs[i - 1] > since) i--;
+    out.push({ cs, ...rest, add: st.trail.slice(i), points: st.trail.length });
+  }
+  return out;
 }
 
 function updateFlight(w, ac, route, now) {
@@ -407,15 +442,15 @@ function updateFlight(w, ac, route, now) {
   }
   st.seen = now;
   // remember the path flown on this leg so any device opening the page can draw it
-  if (st.trailLeg !== st.leg) { st.trail = []; st.trailLeg = st.leg; st.trailStart = now; st.histTried = 0; st.nearDest = false; }
+  if (st.trailLeg !== st.leg) { setTrail(st, []); st.trailLeg = st.leg; st.trailStart = now; st.histTried = 0; st.nearDest = false; }
   // note when it is low and close to this leg's destination, i.e. about to land there
   const destPt = pts[st.leg + 1];
   if (st.phase === 'air' && typeof ac.alt_baro === 'number' && ac.alt_baro < destPt.elev + 3000 && distNm(pos, destPt) < 6) st.nearDest = true;
   st.lastDest = distNm(pos, destPt);
   const lastPt = st.trail[st.trail.length - 1];
   if (!lastPt || distNm(pos, { lat: lastPt[0], lon: lastPt[1] }) > 0.3) {
-    st.trail.push([+ac.lat.toFixed(4), +ac.lon.toFixed(4)]);
-    if (st.trail.length > 800) st.trail = st.trail.filter((_, i) => i % 2 === 0 || i > 700); // thin out the old part
+    addPoint(st, [+ac.lat.toFixed(4), +ac.lon.toFixed(4)]);
+    if (st.trail.length > 800) setTrail(st, st.trail.filter((_, i) => i % 2 === 0 || i > 700)); // thin out the old part
   }
   flightState.set(cs, st);
 
@@ -423,7 +458,7 @@ function updateFlight(w, ac, route, now) {
   const legDist = distNm(o, d), remaining = distNm(pos, d);
   const brief = a => ({ icao: a.icao, iata: a.iata, name: a.name, location: a.location, lat: a.lat, lon: a.lon });
   return {
-    t: now, ac, orig: brief(o), dest: brief(d), trail: st.trail,
+    t: now, ac: slimAircraft(ac), orig: brief(o), dest: brief(d), trail: st.trail,
     dir: d.icao === w.icao ? 'in' : o.icao === w.icao ? 'out' : null,
     phase: st.phase, takeoff: st.takeoff, takeoffEst: st.takeoffEst, landed: st.landed,
     legDist, remaining,
@@ -437,9 +472,18 @@ function updateFlight(w, ac, route, now) {
 // The page may only run code that ships with the app, and only load map tiles from OpenStreetMap.
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org https://server.arcgisonline.com https://tilecache.rainviewer.com https://mesonet.agron.iastate.edu; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json' };
+// Sends text compressed when the browser accepts it (they all do).
+function reply(res, code, headers, body) {
+  const plain = () => { res.writeHead(code, headers); res.end(body); };
+  if (body.length < 1000 || !/text|json|svg/.test(headers['Content-Type']) || !/\bgzip\b/.test(res.req.headers['accept-encoding'] || '')) return plain();
+  zlib.gzip(body, (err, zipped) => {
+    if (err) return plain();
+    res.writeHead(code, { ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' });
+    res.end(zipped);
+  });
+}
 function send(res, code, obj) {
-  res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-  res.end(JSON.stringify(obj));
+  reply(res, code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }, JSON.stringify(obj));
 }
 
 const server = http.createServer(async (req, res) => {
@@ -469,7 +513,11 @@ const server = http.createServer(async (req, res) => {
       if (!/^[A-Z0-9]{3,4}$/.test(code)) return send(res, 400, { error: 'bad code' });
       const w = await ensureWatcher(code);
       if (!w) return send(res, 404, { error: 'unknown airport' });
-      return send(res, 200, { airport: w.icao, tracked: w.list.length, scanSecs: Math.round((w.scanEvery || 0) / 1000), source: w.source, error: w.error, history: history.status, flights: [...w.flights.values()].filter(f => f.dir) });
+      const wasIdle = isIdle(w, Date.now());
+      w.viewed = Date.now();
+      if (wasIdle && w.viewed - w.polled > WATCH_MS) await pollWatcher(w); // catch up before showing it
+      const since = +url.searchParams.get('since') || 0;
+      return send(res, 200, { seq: pathSeq, airport: w.icao, tracked: w.list.length, scanSecs: Math.round((w.scanEvery || 0) / 1000), source: w.source, error: w.error, history: history.status, flights: flightsSince(w, since) });
     }
     if (url.pathname === '/api/radar') return send(res, 200, await getRadar());
     if (url.pathname.startsWith('/api/airport/')) {
@@ -483,8 +531,7 @@ const server = http.createServer(async (req, res) => {
     if (!p.startsWith(PUBLIC + path.sep)) { res.writeHead(403); return res.end(); }
     fs.readFile(p, (err, data) => {
       if (err) { res.writeHead(404); return res.end('not found'); }
-      res.writeHead(200, { 'Content-Type': MIME[path.extname(p)] || 'application/octet-stream', 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' });
-      res.end(data);
+      reply(res, 200, { 'Content-Type': MIME[path.extname(p)] || 'application/octet-stream', 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' }, data);
     });
   } catch (e) {
     send(res, 502, { error: String(e.message || e) });
@@ -496,7 +543,7 @@ function start() {
   setInterval(async () => {
     if (watchBusy) return;
     watchBusy = true;
-    try { for (const w of [...watchers.values()]) await pollWatcher(w); } finally { watchBusy = false; }
+    try { for (const w of [...watchers.values()]) if (pollDue(w, Date.now())) await pollWatcher(w); } finally { watchBusy = false; }
   }, WATCH_MS);
   // resume watching the airports from last time, so takeoffs are caught while the page is closed
   try {
@@ -508,4 +555,4 @@ function start() {
 
 // "node server.js" starts it; the desktop app calls start() itself; tests only load it.
 if (require.main === module) start();
-module.exports = { start, server, LIVE, liveFetch, updateFlight, flightState, distNm, bearing };
+module.exports = { start, server, LIVE, liveFetch, updateFlight, flightState, flightsSince, pollDue };
