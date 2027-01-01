@@ -7,7 +7,7 @@ html, body { height: 100%; margin: 0; }
 body { display: flex; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, "Segoe UI", sans-serif; }
 #map { flex: 1; height: 100%; background: #0c0f13; }
 .tiles { filter: invert(1) hue-rotate(180deg) brightness(1.5) contrast(.85) saturate(.6); }
-#side { width: 340px; flex: none; height: 100%; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
+#side { width: 340px; flex: none; height: 100%; display: flex; flex-direction: column; overflow-y: auto; border-right: 1px solid var(--line); }
 header { display: flex; align-items: baseline; justify-content: space-between; padding: 12px 14px 8px; }
 h1 { font-size: 16px; margin: 0; letter-spacing: .3px; }
 #status { font-size: 11px; color: var(--muted); }
@@ -31,7 +31,7 @@ button:hover { border-color: #3d4858; }
 .muted { color: var(--muted); font-size: 12px; }
 #aptName { min-height: 17px; }
 #count { padding: 8px 14px 4px; }
-#list { list-style: none; margin: 0; padding: 0; overflow-y: auto; flex: 1; }
+#list { list-style: none; margin: 0; padding: 0; overflow-y: auto; flex: 1 0 150px; }
 #list li { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 7px 14px; border-bottom: 1px solid #1c222b; cursor: pointer; }
 #list li:hover { background: var(--panel); }
 #list li.sel { background: #26303d; box-shadow: inset 3px 0 var(--sel); }
@@ -84,7 +84,16 @@ body.noside #map { height: 100%; flex: 1; }
 .radarctl { display: flex; align-items: center; gap: 8px; }
 .radarop { display: none; width: 110px; accent-color: #2b7de9; background: rgba(18,22,28,.75); border-radius: 12px; padding: 6px 8px; }
 .radarctl.on .radarop { display: block; }
-#alerts { padding: 4px 14px 8px; border-bottom: 1px solid var(--line); max-height: 30%; overflow-y: auto; flex: none; }
+h1 small { font-size: 11px; font-weight: 400; color: var(--muted); letter-spacing: 0; }
+#side > * { flex-shrink: 0; }
+#alertForm { display: flex; align-items: center; gap: 6px; padding: 2px 14px 8px; flex: none; }
+#alertForm label { flex: none; }
+#found { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; margin: 0 14px 8px; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; max-height: 45%; overflow-y: auto; flex: none; }
+#found[hidden], #alerts[hidden] { display: none; }
+#found .close { padding: 0 7px; }
+.option + .option { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.setalert { margin-top: 6px; }
+#alerts { padding: 0 14px 8px; max-height: 30%; overflow-y: auto; flex: none; }
 .alert { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 0; }
 .alert button, .toast button { padding: 0 7px; flex: none; }
 .alertrow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 6px 0 0; }

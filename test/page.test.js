@@ -195,3 +195,15 @@ test('a route the plane is nowhere near does not fit, even flying the right way 
   assert.equal(routeFits({ lat: 41.2, lon: -88.6, track: 90, alt_baro: 17275 }, r), false);
   assert.equal(routeFits({ lat: 38.3, lon: -76.6, track: 40, alt_baro: 30000 }, r), true);
 });
+
+test('alerts by number: follow the flight onto another route, and can be for a later leg', async () => {
+  const { check } = await load('alertRules');
+  const KBOI = { icao: 'KBOI', iata: 'BOI' }, typed = (o, ...want) => ({ ...alertFor(...want), airport: '', ...o });
+  const r = check(typed({}, 'soon', 'landed'), air(60, { orig: KBOI, route: ['KBOI', 'KGEG'] }), T0);
+  assert.equal(r.route.orig.icao, 'KBOI'); assert.deepEqual(r.want, ['soon', 'landed']); assert.equal(r.go[0].event, 'rerouted');
+  // out and back GEG-SEA-GEG, asked about the way back: the way out doesn't count as landed
+  const route = ['KGEG', 'KSEA', 'KGEG'], out = air(30, { orig: KGEG, dest: KSEA, route });
+  assert.deepEqual(check(typed({}, 'takeoff', 'landed'), out, T0), { go: [], want: ['takeoff', 'landed'] });
+  const back = check(typed({}, 'takeoff', 'landed'), air(40, { route }), T0);
+  assert.equal(back.seen, true); assert.deepEqual(back.go.map(g => g.event), ['takeoff']);
+});

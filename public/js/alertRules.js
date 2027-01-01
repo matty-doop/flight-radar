@@ -13,18 +13,27 @@ export function available(s, now = Date.now()) {
 }
 
 // alert: {cs, airport, orig, dest, want: [events], made}. s: the flight now, or null if not seen.
-// Returns {go: [{event, title, body}], want: [events still waiting]}.
+// An alert typed in by flight number has airport '' and follows that number wherever it goes.
+// Returns {go: [{event, title, body}], want: [events still waiting]}, plus seen: true once the
+// flight is on the leg asked for, and route: {orig, dest} if a typed one is on another route.
 export function check(alert, s, now = Date.now()) {
   const expired = now - alert.made > KEEP_MS;
   if (!s) return { go: [], want: expired ? [] : alert.want };
   const from = code(alert.orig), to = code(alert.dest), trip = `${from} → ${to}`;
   const sameLeg = s.orig.icao === alert.orig.icao && s.dest.icao === alert.dest.icao;
+  const byNumber = !alert.airport;
+  if (byNumber) {
+    const onRoute = !s.route || s.route.some((c, i) => c === alert.orig.icao && s.route[i + 1] === alert.dest.icao);
+    if (!onRoute) return { want: alert.want, route: { orig: s.orig, dest: s.dest }, go: [{ event: 'rerouted',
+      title: `${alert.cs} is flying ${code(s.orig)} → ${code(s.dest)} today`, body: `Not ${trip} as listed. Your alert now follows the new route` }] };
+  }
   // left on a different route than the one shown when the alert was set
-  if (s.elsewhere || (!sameLeg && s.phase === 'air' && s.orig.icao === alert.orig.icao))
+  if (s.elsewhere || (!byNumber && !sameLeg && s.phase === 'air' && s.orig.icao === alert.orig.icao))
     return { want: [], go: [{ event: 'rerouted', title: `${alert.cs} isn't flying ${trip} today`,
       body: `It looks like it's going ${code(s.orig)} → ${code(s.dest)}, so this alert has been removed` }] };
   // already on its next leg, so it must have landed
-  const movedOn = !sameLeg && s.orig.icao === alert.dest.icao;
+  // (a typed one may be for a later leg, so that only counts once it has been seen on its own)
+  const movedOn = !sameLeg && s.orig.icao === alert.dest.icao && (!byNumber || !!alert.seen);
   if (!sameLeg && !movedOn) return { go: [], want: expired ? [] : alert.want };
 
   if (movedOn || s.phase === 'arrived') {
@@ -42,5 +51,5 @@ export function check(alert, s, now = Date.now()) {
       go.push({ event: 'soon', title: `${alert.cs} arrives at ${to} in ${fmtDur((s.eta - now) / 60e3)}`, body: `${trip} · ${eta}` });
   }
   const done = go.map(g => g.event);
-  return { go, want: alert.want.filter(e => !done.includes(e)) };
+  return { go, want: alert.want.filter(e => !done.includes(e)), seen: true };
 }

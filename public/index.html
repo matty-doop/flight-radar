@@ -10,9 +10,17 @@
 <body>
 <aside id="side">
   <header>
-    <h1>Flight Radar</h1>
+    <h1>Flight Radar <small id="version"></small></h1>
     <span id="status" title="Data status">connecting…</span>
   </header>
+
+  <form id="alertForm">
+    <label for="alertFlight">🔔 Alert me</label>
+    <input id="alertFlight" placeholder="flight number, e.g. DL1979" maxlength="20" spellcheck="false" autocomplete="off">
+    <button>Add</button>
+  </form>
+  <div id="found" hidden></div>
+  <div id="alerts" hidden></div>
 
   <button id="toggleFilters" class="togglebar" aria-expanded="true" aria-controls="filters">
     <span id="filterSummary">Filters</span><span class="chev" aria-hidden="true">▾</span>
@@ -65,7 +73,6 @@
   </section>
 
   <div id="count" class="muted"></div>
-  <div id="alerts" hidden></div>
   <ul id="list"></ul>
   <div id="detail" hidden></div>
   <footer class="muted">

@@ -23,6 +23,7 @@ function authorized(req) {
   const a = crypto.createHash('sha256').update(given).digest(), b = crypto.createHash('sha256').update(PASSWORD).digest();
   return crypto.timingSafeEqual(a, b);
 }
+const VERSION = require('./package.json').version;
 const PUBLIC = path.join(__dirname, 'public');
 // Where downloaded lookup files are kept. The packaged desktop app points this at a writable per-user folder.
 const DATA_DIR = process.env.DATA_DIR || __dirname;
@@ -377,6 +378,100 @@ async function trySecondRoute(cs, ac, tried) {
   for (const w of watchers.values()) if (r.codes.includes(w.icao) && !w.byCs.has(cs)) { const e = { cs, pts, second: true }; w.byCs.set(cs, e); w.list.push(e); }
 }
 
+// ---------- flights typed in by number ----------
+// Followed on their own, whichever airport is on screen, for as long as a page keeps asking.
+const typed = { icao: '', any: true, list: [], byCs: new Map(), cursor: 0, flights: new Map(), alerts: new Set(), asked: new Map(), stray: new Map() };
+function dropOldTyped(now) {
+  for (const [cs, t] of typed.asked) if (now - t > 3 * 60e3) { typed.asked.delete(cs); typed.byCs.delete(cs); typed.flights.delete(cs); typed.stray.delete(cs); }
+  typed.list = [...typed.byCs.values()];
+}
+async function publishedRoute(cs) {
+  const [airports, text] = await Promise.all([loadAirports(), loadRoutesText()]);
+  const at = text.indexOf(`\n${cs},`);
+  if (at < 0) return null;
+  const pts = (text.slice(at + 1, text.indexOf('\n', at + 1) >>> 0).trim().split(',')[4] || '').split('-').map(c => airports.get(c));
+  return pts.length > 1 && pts.every(Boolean) ? { cs, pts } : null;
+}
+// Starts following these callsigns, if a route is known for them, and looks for the new ones at once.
+async function followTyped(list) {
+  let added = false;
+  for (const cs of list) {
+    if (!typed.byCs.has(cs)) {
+      let route = await publishedRoute(cs);
+      if (!route) { const r = await lookupSecondRoute(cs); route = r && { cs, pts: r.airports, second: true }; }
+      if (!route) continue;
+      typed.byCs.set(cs, route); added = true;
+    }
+    typed.asked.set(cs, Date.now());
+  }
+  dropOldTyped(Date.now());
+  if (added) await pollWatcher(typed);
+}
+// In the air, but not on any route we know for it.
+const isStray = (cs, now, atLeast) => { const s = typed.stray.get(cs); return !!s && now - s.last < 90e3 && s.last - s.since >= atLeast; };
+
+// Tickets say DL1979; the plane says DAL1979. Small airlines not listed here are looked up.
+const AIRLINES = { DL: 'DAL', UA: 'UAL', AA: 'AAL', WN: 'SWA', B6: 'JBU', AS: 'ASA', NK: 'NKS', F9: 'FFT', G4: 'AAY', HA: 'HAL', SY: 'SCX', MX: 'MXY', XP: 'CXP',
+  OO: 'SKW', YX: 'RPA', MQ: 'ENY', OH: 'JIA', PT: 'PDT', '9E': 'EDV', G7: 'GJS', YV: 'ASH', C5: 'UCA', QX: 'QXE', AC: 'ACA', WS: 'WJA', PD: 'POE',
+  BA: 'BAW', VS: 'VIR', LH: 'DLH', AF: 'AFR', KL: 'KLM', FR: 'RYR', U2: 'EZY', EI: 'EIN', IB: 'IBE', TK: 'THY', EK: 'UAE', QR: 'QTR', FX: 'FDX', '5X': 'UPS',
+  DELTA: 'DAL', UNITED: 'UAL', AMERICAN: 'AAL', SOUTHWEST: 'SWA', JETBLUE: 'JBU', ALASKA: 'ASA', SPIRIT: 'NKS', FRONTIER: 'FFT', ALLEGIANT: 'AAY', SKYWEST: 'SKW' };
+// Smaller airlines that fly under the big ones' flight numbers, using their own callsign.
+const PARTNERS = { UAL: ['SKW', 'RPA', 'GJS', 'ASH', 'UCA'], DAL: ['EDV', 'SKW', 'RPA'], AAL: ['ENY', 'JIA', 'PDT', 'RPA', 'SKW'], ASA: ['QXE', 'SKW'], ACA: ['JZA'] };
+// "dl 1979" -> {airline: 'DL', num: '1979'}, or null if it isn't an airline flight number.
+function parseFlight(text) {
+  const t = String(text).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const name = /^([A-Z]{4,})0*(\d{1,4})$/.exec(t);
+  if (name) return AIRLINES[name[1]] ? { airline: name[1], num: name[2] } : null;
+  if (/^N\d/.test(t)) return null; // a US tail number
+  const m = /^([A-Z]{3}|[A-Z][A-Z0-9]|\d[A-Z])0*([1-9]\d{0,3}[A-Z]{0,2})$/.exec(t);
+  return m && { airline: m[1], num: m[2] };
+}
+const airlineCodes = new Map();
+async function airlineIcao(code) {
+  if (AIRLINES[code]) return AIRLINES[code];
+  if (code.length === 3) return code;
+  if (!airlineCodes.has(code)) {
+    const j = await getJson('https://api.adsbdb.com/v0/airline/' + code, 8000);
+    const a = j && Array.isArray(j.response) && j.response.find(x => /^[A-Z]{3}$/.test(x.icao));
+    airlineCodes.set(code, a ? a.icao : null);
+  }
+  return airlineCodes.get(code);
+}
+// Everything a typed flight number could mean: one entry per callsign, with the legs still ahead.
+async function findFlight(text) {
+  const p = parseFlight(text);
+  if (!p) return { bad: true, flights: [] };
+  const airline = await airlineIcao(p.airline);
+  if (!airline) return { flights: [] };
+  const main = airline + p.num, all = [main];
+  for (const x of PARTNERS[airline] || []) if (await publishedRoute(x + p.num)) all.push(x + p.num);
+  await followTyped(all);
+  if (all.some(cs => isStray(cs, Date.now(), 0))) { // give a wrong route the chance to be corrected
+    for (const cs of all) if (isStray(cs, Date.now(), 0)) await lookupSecondRoute(cs);
+    await pollWatcher(typed);
+  }
+  const now = Date.now(), brief = a => ({ icao: a.icao, iata: a.iata, location: a.location }), flights = [];
+  for (const cs of all) {
+    const route = routeFor(typed, cs, now);
+    if (!route) continue;
+    const live = flightStatus(typed, cs, now);
+    let legs = route.pts.slice(1).map((d, i) => ({ orig: brief(route.pts[i]), dest: brief(d) }));
+    if (live) {
+      const i = legs.findIndex(l => l.orig.icao === live.orig.icao && l.dest.icao === live.dest.icao);
+      legs = legs.slice(Math.max(0, i)); legs[0].live = live;
+    }
+    // not seen yet: say so if the two sources disagree about where it goes
+    let other = null;
+    if (!live && !route.second && cs === main) {
+      const r = await lookupSecondRoute(cs);
+      if (r && !r.codes.slice(1).every((c, i) => route.pts.some((q, k) => q.icao === r.codes[i] && route.pts[k + 1]?.icao === c))) other = r.airports.map(brief);
+    }
+    flights.push({ cs, partner: cs !== main || undefined, legs, other, stray: isStray(cs, now, 0) });
+  }
+  flights.sort((a, b) => !!b.legs[0].live - !!a.legs[0].live); // flying now first
+  return { flights, now, unchecked: !!typed.error };
+}
+
 async function pollWatcher(w) {
   if (!w.list.length) return;
   w.polled = Date.now();
@@ -400,14 +495,18 @@ async function pollWatcher(w) {
     for (const ac of j.ac || j.aircraft || []) {
       const cs = (ac.flight || '').trim(), route = w.byCs.has(cs) && routeFor(w, cs, now);
       if (!route || ac.lat == null || (ac.seen_pos ?? 0) > 90) continue;
-      if (!route.pts.some(p => p.icao === w.icao)) { w.flights.delete(cs); continue; } // really on a route elsewhere
+      if (!w.any && !route.pts.some(p => p.icao === w.icao)) { w.flights.delete(cs); continue; } // really on a route elsewhere
       const f = updateFlight(w, ac, route, now);
       if (f) w.flights.set(cs, f); else w.flights.delete(cs);
+      if (w.any) {
+        const s = w.stray.get(cs);
+        if (f || ac.alt_baro === 'ground') w.stray.delete(cs); else w.stray.set(cs, { since: s && now - s.last < 120e3 ? s.since : now, last: now });
+      }
       const c = corrected.get(cs);
       if (c && f && !f.off) c.seen = now;
       else if (c && !f) corrected.delete(cs); // no longer fits either: go back to the published one
       if ((!f || f.off) && ac.alt_baro !== 'ground' && !c) trySecondRoute(cs, ac, route.pts);
-      if (f && f.phase === 'air') fetchHistory(ac.hex, cs, route);
+      if (f && f.phase === 'air' && !w.any) fetchHistory(ac.hex, cs, route);
     }
     const maxAge = 90e3; // followed flights are re-checked every poll, so 90 s unseen means gone
     for (const [cs, f] of w.flights) if (now - f.t > maxAge) w.flights.delete(cs);
@@ -475,12 +574,13 @@ function flightsSince(w, since) {
 // arrived with likely: true. Null if it can't be seen and there is no reason to think it landed.
 function flightStatus(w, cs, now) {
   const f = w.flights.get(cs), st = flightState.get(cs), r = routeFor(w, cs, now);
+  const along = w.any && r ? { route: r.pts.map(p => p.icao) } : {};
   // turned out to be going somewhere else: say where
-  if (r && r.second && !r.pts.some(p => p.icao === w.icao)) return { phase: 'air', orig: r.pts[0], dest: r.pts[r.pts.length - 1], elsewhere: true, eta: null };
-  if (f) return { phase: f.phase, orig: f.orig, dest: f.dest, eta: f.eta, takeoff: f.takeoff, takeoffEst: f.takeoffEst, landed: f.landed };
+  if (!w.any && r && r.second && !r.pts.some(p => p.icao === w.icao)) return { phase: 'air', orig: r.pts[0], dest: r.pts[r.pts.length - 1], elsewhere: true, eta: null };
+  if (f) return { phase: f.phase, orig: f.orig, dest: f.dest, eta: f.eta, takeoff: f.takeoff, takeoffEst: f.takeoffEst, landed: f.landed, ...along };
   if (!st || !r || st.phase !== 'air' || now - st.seen < 90e3 || now - st.seen > 3 * 3600e3) return null;
   if (!st.nearDest && !(st.lastDest < 30 && now > st.eta)) return null;
-  return { phase: 'arrived', likely: true, orig: r.pts[st.leg], dest: r.pts[st.leg + 1], landed: st.seen };
+  return { phase: 'arrived', likely: true, orig: r.pts[st.leg], dest: r.pts[st.leg + 1], landed: st.seen, ...along };
 }
 
 // Airlines reuse flight numbers on new routes faster than the published list catches up. A plane
@@ -636,6 +736,14 @@ const server = http.createServer(async (req, res) => {
       const since = +url.searchParams.get('since') || 0;
       return send(res, 200, { now: Date.now(), seq: pathSeq, airport: w.icao, tracked: w.list.length, scanSecs: Math.round((w.scanEvery || 0) / 1000), source: w.source, error: w.error, history: history.status, flights: flightsSince(w, since) });
     }
+    if (url.pathname === '/api/version') return send(res, 200, { version: VERSION });
+    if (url.pathname === '/api/find') return send(res, 200, await findFlight((url.searchParams.get('flight') || '').slice(0, 20)));
+    if (url.pathname === '/api/status' && !url.searchParams.get('airport')) { // alerts set by flight number
+      const list = (url.searchParams.get('cs') || '').split(',').filter(c => /^[A-Z]{3}\d[A-Z0-9]{0,5}$/.test(c)).slice(0, 50);
+      await followTyped(list);
+      const now = Date.now();
+      return send(res, 200, { now, flights: Object.fromEntries(list.map(c => [c, flightStatus(typed, c, now)])), stray: list.filter(c => isStray(c, now, 60e3)) });
+    }
     if (url.pathname === '/api/status') {
       const code = (url.searchParams.get('airport') || '').toUpperCase();
       if (!/^[A-Z0-9]{3,4}$/.test(code)) return send(res, 400, { error: 'bad code' });
@@ -669,7 +777,7 @@ function start() {
   setInterval(async () => {
     if (watchBusy) return;
     watchBusy = true;
-    try { for (const w of [...watchers.values()]) if (pollDue(w, Date.now())) await pollWatcher(w); } finally { watchBusy = false; }
+    try { dropOldTyped(Date.now()); for (const w of [...watchers.values(), typed]) if (pollDue(w, Date.now())) await pollWatcher(w); } finally { watchBusy = false; }
   }, WATCH_MS);
   // resume watching the airports from last time, so takeoffs are caught while the page is closed
   try {
@@ -681,4 +789,4 @@ function start() {
 
 // "node server.js" starts it; the desktop app calls start() itself; tests only load it.
 if (require.main === module) start();
-module.exports = { start, server, LIVE, liveFetch, updateFlight, flightState, flightsSince, pollDue, flightStatus, pollWatcher, lookupSecondRoute, SECOND };
+module.exports = { start, server, LIVE, liveFetch, updateFlight, flightState, flightsSince, pollDue, flightStatus, pollWatcher, lookupSecondRoute, SECOND, parseFlight, findFlight, typed };

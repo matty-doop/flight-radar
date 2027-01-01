@@ -261,3 +261,37 @@ test('second source: a rest after trouble, and the answer is not remembered', as
     assert.equal(await lookupSecondRoute('RX1'), null);
   } finally { globalThis.fetch = real; SECOND.restUntil = 0; }
 });
+
+// ---------- alerts by flight number ----------
+test('typed flight numbers are understood', () => {
+  const { parseFlight } = require('../server.js');
+  const p = t => { const r = parseFlight(t); return r && `${r.airline} ${r.num}`; };
+  assert.equal(p('dl 1979'), 'DL 1979'); assert.equal(p('DL0123'), 'DL 123'); assert.equal(p('DAL1979'), 'DAL 1979');
+  assert.equal(p('B6 1234'), 'B6 1234'); assert.equal(p('9E5021'), '9E 5021'); assert.equal(p('Delta 1979'), 'DELTA 1979');
+  assert.equal(p('SKW385A'), 'SKW 385A'); assert.equal(p('KLC42U'), 'KLC 42U');
+  for (const bad of ['N821DN', 'N12345', '1979', 'KUNV', '', 'DL', 'NONSENSE12']) assert.equal(p(bad), null, bad);
+});
+
+test('finding a typed flight: waits if unseen, shows it live, offers partner airlines and both legs', async t => {
+  const fs = require('node:fs'), path = require('node:path');
+  for (const f of ['airports.csv', 'routes.csv.gz']) { // real lists if this computer has them, else skip
+    const src = path.join(__dirname, '..', f); if (!fs.existsSync(src)) return t.skip('no downloaded lists here');
+    fs.copyFileSync(src, path.join(process.env.DATA_DIR, f));
+  }
+  const { findFlight, typed, SECOND } = require('../server.js');
+  SECOND.gap = 0; SECOND.restUntil = 0;
+  let planes = []; const real = globalThis.fetch;
+  for (const s of LIVE) Object.assign(s, { gap: 0, nextAt: 0, blockedUntil: 0 });
+  globalThis.fetch = async u => u.includes('adsbdb') ? reply(404, {}) : reply(200, { ac: planes.filter(p => u.includes(p.flight)) });
+  try {
+    const unseen = await findFlight('UA5327');
+    const skw = unseen.flights.find(f => f.cs === 'SKW5327');
+    assert.ok(skw); assert.ok(!skw.legs[0].live); assert.equal(skw.partner, true);
+    assert.ok(typed.byCs.has('SKW5327'));
+    assert.deepEqual((await findFlight('hello')).bad, true);
+    const r = typed.byCs.get('SKW5327').pts; typed.byCs.clear();
+    planes = [{ ...flying(between(r[0], r[1], .5), { track: 270 }), flight: 'SKW5327' }];
+    const live = await findFlight('UA5327');
+    assert.equal(live.flights[0].cs, 'SKW5327'); assert.equal(live.flights[0].legs[0].live.phase, 'air');
+  } finally { globalThis.fetch = real; }
+});

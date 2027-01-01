@@ -78,3 +78,5 @@ setCollapsed(S.collapsed);
 
 setAirport(S.airport, true);
 setInterval(poll, POLL_MS);
+
+fetch('/api/version').then(r => r.json()).then(j => { $('version').textContent = 'v' + j.version; }, () => {});

@@ -8,7 +8,7 @@ import { csOf, onGround, vsOf, trackOf, kindOf } from './aircraft.js';
 import { classify, passes, routeFits } from './traffic.js';
 import { setFix, placeOf } from './motion.js';
 import { planeIcon } from './icons.js';
-import { alertRow } from './alerts.js';
+import { alertRow, findFlight } from './alerts.js';
 import { fmtAlt, timing, routeText } from './format.js';
 
 const trailLine = L.polyline([], { color: COLORS.sel, weight: 2, opacity: .8 }).addTo(map);
@@ -164,6 +164,10 @@ function renderDetail() {
   box.replaceChildren(h, routeLine, dl);
   const alertMe = ac._w && st.apt && alertRow(ac._w, st.apt.icao);
   if (alertMe) routeLine.after(alertMe);
+  else if (!ac._w && /^[A-Z]{3}\d/.test(csOf(ac)) && !onGround(ac)) { // airline flight seen nearby, not one being followed
+    const b = el('button', 'setalert', '🔔 Set an alert'); b.onclick = () => findFlight(csOf(ac));
+    routeLine.after(b);
+  }
   if (ac.desc || ac.ownOp) box.append(el('div', 'muted', [ac.desc, ac.ownOp].filter(Boolean).join(' · ')));
 }
 
