@@ -164,3 +164,19 @@ test('unviewed airports are checked every 30 s, viewed ones every time', () => {
   assert.equal(polls(0), 20);
   assert.equal(polls(T0 + 10 * MIN), 120);
 });
+
+test('flight status: a landing nobody saw is reported as likely, a lost signal is not', () => {
+  const { flightStatus } = require('../server.js');
+  const status = (...sightings) => {
+    const route = { cs: `ST${++n}`, pts: [A, B] }, w = { icao: 'KGEG', flights: new Map(), byCs: new Map([[`ST${n}`, route]]) };
+    let t; for (const [ac, at] of sightings) { updateFlight(w, ac, route, at); t = at; }
+    return after => flightStatus(w, route.cs, t + after * MIN); // not in w.flights: it has vanished
+  };
+  const low = status([flying(between(A, B, .9)), T0], [flying(between(A, B, .99), { alt_baro: 3200 }), T0 + 4 * MIN]);
+  assert.equal(low(1), null);                                   // only just lost
+  assert.equal(low(2).phase, 'arrived'); assert.equal(low(2).likely, true); assert.equal(low(2).landed, T0 + 4 * MIN);
+  assert.equal(low(200), null);                                 // too long ago to say
+  const near = status([flying(between(A, B, .9), { alt_baro: 9000 }), T0]); // lost about 19 nm out
+  assert.equal(near(3), null); assert.equal(near(20).likely, true);
+  assert.equal(status([flying(between(A, B, .5)), T0])(60), null); // lost mid-route
+});

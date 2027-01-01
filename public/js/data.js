@@ -86,8 +86,12 @@ export async function poll() {
       const last = t[t.length - 1];
       if (!last || last[0] !== ac.lat || last[1] !== ac.lon) { t.push([ac.lat, ac.lon]); if (t.length > 400) t.shift(); }
     }
-    $('status').textContent = `${j.source} · ${new Date().toLocaleTimeString()}`;
-    $('status').className = '';
+    // say so when the sources are slow and the positions on screen are getting old
+    const age = watching && j.flights.length ? Math.round((j.now - Math.max(...j.flights.map(f => f.t))) / 1000) : 0;
+    const old = age >= 15;
+    $('status').textContent = old ? `${j.source} · positions ${age} s old` : `${j.source} · ${new Date().toLocaleTimeString()}`;
+    $('status').className = old ? 'err' : '';
+    $('status').title = old && j.error ? j.error : 'Data status';
     render();
     if (st.needFit && st.aircraft.length) {
       st.needFit = false;

@@ -84,3 +84,11 @@ body.noside #map { height: 100%; flex: 1; }
 .radarctl { display: flex; align-items: center; gap: 8px; }
 .radarop { display: none; width: 110px; accent-color: #2b7de9; background: rgba(18,22,28,.75); border-radius: 12px; padding: 6px 8px; }
 .radarctl.on .radarop { display: block; }
+#alerts { padding: 4px 14px 8px; border-bottom: 1px solid var(--line); max-height: 30%; overflow-y: auto; flex: none; }
+.alert { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 0; }
+.alert button, .toast button { padding: 0 7px; flex: none; }
+.alertrow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 6px 0 0; }
+.alertrow .chk { color: var(--text); cursor: pointer; }
+#toasts { position: fixed; top: 14px; right: 14px; z-index: 2000; display: grid; gap: 8px; width: min(340px, calc(100vw - 28px)); max-height: 80vh; overflow-y: auto; }
+.toast { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: start; background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--sel); border-radius: 6px; padding: 10px 12px; box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+.toast .muted { grid-column: 1 / -1; }

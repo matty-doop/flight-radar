@@ -8,6 +8,7 @@ import { csOf, onGround, vsOf, trackOf, kindOf } from './aircraft.js';
 import { classify, passes } from './traffic.js';
 import { setFix, placeOf } from './motion.js';
 import { planeIcon } from './icons.js';
+import { alertRow } from './alerts.js';
 import { fmtAlt, timing, routeText } from './format.js';
 
 const trailLine = L.polyline([], { color: COLORS.sel, weight: 2, opacity: .8 }).addTo(map);
@@ -159,6 +160,8 @@ function renderDetail() {
   if (ac._w) rows.push(['To go', `${Math.round(ac._w.remaining)} nm`], ['Trip', `${Math.round(ac._w.legDist)} nm`]);
   for (const [k, v] of rows) dl.append(el('dt', '', k), el('dd', '', v));
   box.replaceChildren(h, routeLine, dl);
+  const alertMe = ac._w && st.apt && alertRow(ac._w, st.apt.icao);
+  if (alertMe) routeLine.after(alertMe);
   if (ac.desc || ac.ownOp) box.append(el('div', 'muted', [ac.desc, ac.ownOp].filter(Boolean).join(' · ')));
 }
 

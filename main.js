@@ -63,6 +63,7 @@ async function start() {
     width: 1400, height: 900, minWidth: 380, minHeight: 500,
     backgroundColor: '#12161c', title: 'Flight Radar', autoHideMenuBar: true,
     icon: path.join(__dirname, 'build', 'icon.png'),
+    // Alerts use normal system notifications, sent by the page.
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   // Links to other sites open in the normal browser, never inside the app window.
@@ -73,6 +74,7 @@ async function start() {
   watchForUpdates();
 }
 
+app.setAppUserModelId('com.mattydoop.flightradar'); // Windows needs this to show notifications under the app's name
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });

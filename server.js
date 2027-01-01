@@ -280,9 +280,23 @@ const IDLE_AFTER = 60e3, IDLE_MS = 30e3;
 const isIdle = (w, now) => now - (w.viewed || 0) > IDLE_AFTER;
 const pollDue = (w, now) => !isIdle(w, now) || now - (w.polled || 0) > IDLE_MS - WATCH_MS / 2;
 
-async function ensureWatcher(icao) {
-  let w = watchers.get(icao);
+const opening = new Map(); // icao -> promise, so two requests at once don't start it twice
+function ensureWatcher(icao) {
+  const w = watchers.get(icao);
   if (w) { watchers.delete(icao); watchers.set(icao, w); return w; } // most recent last
+  if (!opening.has(icao)) opening.set(icao, openWatcher(icao).finally(() => opening.delete(icao)));
+  return opening.get(icao);
+}
+// Airports with alerts waiting are kept even when others are opened, up to a limit.
+const hasAlerts = (w, now = Date.now()) => now - (w.alertAt || 0) < 3 * 60e3;
+function dropOldWatchers() {
+  for (const [icao, w] of [...watchers].slice(0, -1)) {
+    if (watchers.size <= MAX_WATCHERS) return;
+    if (!hasAlerts(w) || watchers.size > MAX_WATCHERS * 2) watchers.delete(icao);
+  }
+}
+
+async function openWatcher(icao) {
   const [airports, text] = await Promise.all([loadAirports(), loadRoutesText()]);
   const apt = airports.get(icao);
   if (!apt) return null;
@@ -296,9 +310,9 @@ async function ensureWatcher(icao) {
     if (pts.length < 2 || pts.some(p => !p)) continue;
     list.push({ cs: f[0], pts });
   }
-  w = { icao, apt, list, byCs: new Map(list.map(r => [r.cs, r])), cursor: 0, flights: new Map(), source: null, error: null };
+  const w = { icao, apt, list, byCs: new Map(list.map(r => [r.cs, r])), cursor: 0, flights: new Map(), alerts: new Set(), source: null, error: null };
   watchers.set(icao, w);
-  while (watchers.size > MAX_WATCHERS) watchers.delete(watchers.keys().next().value);
+  dropOldWatchers();
   fs.writeFile(WATCH_FILE, JSON.stringify([...watchers.keys()]), () => {});
   await pollWatcher(w);
   return w;
@@ -307,7 +321,9 @@ async function ensureWatcher(icao) {
 async function pollWatcher(w) {
   if (!w.list.length) return;
   w.polled = Date.now();
-  const active = [...w.flights.keys()].slice(0, CHUNK - 20).map(cs => w.byCs.get(cs)).filter(Boolean);
+  // flights with alerts first, so they are never the ones left out at a very busy airport
+  const keys = hasAlerts(w) ? new Set([...w.alerts, ...w.flights.keys()]) : w.flights.keys();
+  const active = [...keys].slice(0, CHUNK - 20).map(cs => w.byCs.get(cs)).filter(Boolean);
   const want = new Set(active.map(r => r.cs));
   const chunk = active.slice();
   for (let n = 0; n < w.list.length && chunk.length < CHUNK; n++) {
@@ -388,6 +404,17 @@ function flightsSince(w, since) {
   return out;
 }
 
+// Where a flight is now, for alerts. Small airports often have no ground coverage, so a flight
+// that disappears low and close to its destination, or near it and past its ETA, is reported as
+// arrived with likely: true. Null if it can't be seen and there is no reason to think it landed.
+function flightStatus(w, cs, now) {
+  const f = w.flights.get(cs), st = flightState.get(cs), r = w.byCs.get(cs);
+  if (f) return { phase: f.phase, orig: f.orig, dest: f.dest, eta: f.eta, takeoff: f.takeoff, takeoffEst: f.takeoffEst, landed: f.landed };
+  if (!st || !r || st.phase !== 'air' || now - st.seen < 90e3 || now - st.seen > 3 * 3600e3) return null;
+  if (!st.nearDest && !(st.lastDest < 30 && now > st.eta)) return null;
+  return { phase: 'arrived', likely: true, orig: r.pts[st.leg], dest: r.pts[st.leg + 1], landed: st.seen };
+}
+
 function updateFlight(w, ac, route, now) {
   const cs = route.cs, pts = route.pts, pos = { lat: ac.lat, lon: ac.lon };
   let st = flightState.get(cs);
@@ -456,14 +483,15 @@ function updateFlight(w, ac, route, now) {
 
   const o = pts[st.leg], d = pts[st.leg + 1];
   const legDist = distNm(o, d), remaining = distNm(pos, d);
+  // still far out: assume at least cruise speed, so a slow climb-out doesn't inflate the ETA
+  st.eta = st.phase === 'air' ? now + remaining / Math.max(ac.gs || 0, remaining > 100 ? 380 : 200) * 3600e3 + 3 * 60e3 : null;
   const brief = a => ({ icao: a.icao, iata: a.iata, name: a.name, location: a.location, lat: a.lat, lon: a.lon });
   return {
     t: now, ac: slimAircraft(ac), orig: brief(o), dest: brief(d), trail: st.trail,
     dir: d.icao === w.icao ? 'in' : o.icao === w.icao ? 'out' : null,
     phase: st.phase, takeoff: st.takeoff, takeoffEst: st.takeoffEst, landed: st.landed,
     legDist, remaining,
-    // still far out: assume at least cruise speed, so a slow climb-out doesn't inflate the ETA
-    eta: st.phase === 'air' ? now + remaining / Math.max(ac.gs || 0, remaining > 100 ? 380 : 200) * 3600e3 + 3 * 60e3 : null,
+    eta: st.eta,
     estMin: Math.round(legDist / 400 * 60 + 12),
   };
 }
@@ -517,7 +545,16 @@ const server = http.createServer(async (req, res) => {
       w.viewed = Date.now();
       if (wasIdle && w.viewed - w.polled > WATCH_MS) await pollWatcher(w); // catch up before showing it
       const since = +url.searchParams.get('since') || 0;
-      return send(res, 200, { seq: pathSeq, airport: w.icao, tracked: w.list.length, scanSecs: Math.round((w.scanEvery || 0) / 1000), source: w.source, error: w.error, history: history.status, flights: flightsSince(w, since) });
+      return send(res, 200, { now: Date.now(), seq: pathSeq, airport: w.icao, tracked: w.list.length, scanSecs: Math.round((w.scanEvery || 0) / 1000), source: w.source, error: w.error, history: history.status, flights: flightsSince(w, since) });
+    }
+    if (url.pathname === '/api/status') {
+      const code = (url.searchParams.get('airport') || '').toUpperCase();
+      if (!/^[A-Z0-9]{3,4}$/.test(code)) return send(res, 400, { error: 'bad code' });
+      const list = (url.searchParams.get('cs') || '').split(',').filter(c => /^[A-Z0-9]{2,8}$/.test(c)).slice(0, 50);
+      const w = await ensureWatcher(code);
+      if (!w) return send(res, 404, { error: 'unknown airport' });
+      w.alertAt = Date.now(); w.alerts = new Set(list);
+      return send(res, 200, { now: w.alertAt, flights: Object.fromEntries(list.map(c => [c, flightStatus(w, c, w.alertAt)])) });
     }
     if (url.pathname === '/api/radar') return send(res, 200, await getRadar());
     if (url.pathname.startsWith('/api/airport/')) {
@@ -555,4 +592,4 @@ function start() {
 
 // "node server.js" starts it; the desktop app calls start() itself; tests only load it.
 if (require.main === module) start();
-module.exports = { start, server, LIVE, liveFetch, updateFlight, flightState, flightsSince, pollDue };
+module.exports = { start, server, LIVE, liveFetch, updateFlight, flightState, flightsSince, pollDue, flightStatus };

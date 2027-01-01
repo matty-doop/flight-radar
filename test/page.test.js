@@ -134,3 +134,40 @@ test('trip text', async () => {
   assert.match(timing({ _w: { ...w, phase: 'air', takeoff: T0, takeoffEst: true, eta: T0 + 30 * 60e3 } }, T0), /^Left SEA ~.*ETA GEG .*\(30 min\)$/);
   assert.equal(routeText({ _w: w }, new Map()), 'SEA → GEG');
 });
+
+// ---------- alerts ----------
+const MIN = 60e3;
+const alertFor = (...want) => ({ cs: 'ASA1', airport: 'KGEG', orig: KSEA, dest: KGEG, want, made: T0 });
+const air = (etaMin, o = {}) => ({ phase: 'air', orig: KSEA, dest: KGEG, takeoff: T0, eta: T0 + etaMin * MIN, ...o });
+
+test('alerts go off once each, in order, through a whole flight', async () => {
+  const { check } = await load('alertRules');
+  let a = alertFor('takeoff', 'soon', 'landed'); const log = [];
+  for (const s of [{ phase: 'origin', orig: KSEA, dest: KGEG }, null, air(45), air(45), air(21), air(20), air(8), null,
+    { phase: 'arrived', orig: KSEA, dest: KGEG, landed: T0 }, { phase: 'arrived', orig: KSEA, dest: KGEG, landed: T0 }]) {
+    const r = check(a, s, T0); a = { ...a, want: r.want }; log.push(r.go.map(g => g.event).join());
+  }
+  assert.deepEqual(log, ['', '', 'takeoff', '', '', 'soon', '', '', 'landed', '']);
+});
+
+test('alert wording', async () => {
+  const { check } = await load('alertRules');
+  const title = (a, s) => check(a, s, T0).go[0].title;
+  assert.equal(title(alertFor('takeoff'), air(45)), 'ASA1 has taken off from SEA');
+  assert.equal(title(alertFor('soon'), air(18)), 'ASA1 arrives at GEG in 18 min');
+  assert.equal(title(alertFor('landed'), { phase: 'arrived', orig: KSEA, dest: KGEG, landed: T0 }), 'ASA1 has landed at GEG');
+  assert.equal(title(alertFor('landed'), { phase: 'arrived', likely: true, orig: KSEA, dest: KGEG, landed: T0 }), 'ASA1 has probably landed at GEG');
+});
+
+test('alerts: next leg means it landed, other trips are ignored, old ones expire', async () => {
+  const { check, available } = await load('alertRules');
+  const KBOI = { icao: 'KBOI', iata: 'BOI' };
+  assert.deepEqual(check(alertFor('landed'), air(60, { orig: KGEG, dest: KBOI }), T0).go.map(g => g.event), ['landed']);
+  assert.deepEqual(check(alertFor('takeoff', 'landed'), air(60, { orig: KBOI, dest: KSEA }), T0), { go: [], want: ['takeoff', 'landed'] });
+  assert.deepEqual(check(alertFor('takeoff'), null, T0 + 23 * 60 * MIN).want, ['takeoff']);
+  assert.deepEqual(check(alertFor('takeoff'), null, T0 + 25 * 60 * MIN).want, []);
+  assert.deepEqual(available({ phase: 'origin' }, T0), ['takeoff', 'soon', 'landed']);
+  assert.deepEqual(available(air(50), T0), ['soon', 'landed']);
+  assert.deepEqual(available(air(10), T0), ['landed']);
+  assert.deepEqual(available({ phase: 'arrived' }, T0), []);
+});
